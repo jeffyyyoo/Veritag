@@ -754,6 +754,10 @@ impl VeritagRegistry {
             return Err(RegistryError::ClaimLimitReached);
         }
 
+        if Self::has_pending_claim(&env, &unit_id, unit.claims_used) {
+            return Err(RegistryError::ClaimAlreadyPending);
+        }
+
         let claim_id = unit.claims_used + 1;
         unit.claims_used = claim_id;
         unit.history_len = unit.history_len.saturating_add(1);
@@ -793,7 +797,7 @@ impl VeritagRegistry {
         }
 
         let mut unit = storage::get_unit(&env, &unit_id).ok_or(RegistryError::UnitNotFound)?;
-        Self::ensure_unit_not_retired(&unit)?;
+        Self::ensure_unit_operational(&env, &unit)?;
         let mut claim =
             storage::get_claim(&env, &unit_id, claim_id).ok_or(RegistryError::ClaimNotFound)?;
 
@@ -1096,6 +1100,8 @@ impl VeritagRegistry {
                 activated: false,
                 warranty_valid: false,
                 batch_recalled: false,
+                batch_frozen: false,
+                batch_expired: false,
                 owner: None,
                 activated_at: 0,
                 warranty_expiry: 0,
@@ -1106,6 +1112,8 @@ impl VeritagRegistry {
 
         let leaf = merkle::compute_leaf(&env, &serial_hash, &secret_hash);
         let proof_valid = merkle::verify_proof(&env, &batch.merkle_root, &leaf, &proof);
+        let batch_frozen = batch.frozen;
+        let batch_expired = batch.status == BatchStatus::Expired;
 
         if let Some(unit) = storage::get_unit(&env, &unit_id) {
             let view = Self::build_unit_view(&env, unit_id.clone(), unit);
@@ -1113,6 +1121,7 @@ impl VeritagRegistry {
                 UnitStatus::Recalled => VerifyStatus::Recalled,
                 UnitStatus::Flagged => VerifyStatus::Flagged,
                 UnitStatus::Retired => VerifyStatus::Retired,
+                UnitStatus::Active if !proof_valid => VerifyStatus::InvalidProof,
                 UnitStatus::Active => VerifyStatus::AuthenticActive,
             };
             return VerifyResult {
@@ -1123,6 +1132,8 @@ impl VeritagRegistry {
                 activated: true,
                 warranty_valid: view.warranty_valid,
                 batch_recalled: view.batch_recalled,
+                batch_frozen,
+                batch_expired,
                 owner: Some(view.owner),
                 activated_at: view.activated_at,
                 warranty_expiry: view.warranty_expiry,
@@ -1140,6 +1151,8 @@ impl VeritagRegistry {
                 activated: false,
                 warranty_valid: false,
                 batch_recalled: batch.recalled,
+                batch_frozen,
+                batch_expired,
                 owner: None,
                 activated_at: 0,
                 warranty_expiry: 0,
@@ -1162,6 +1175,8 @@ impl VeritagRegistry {
             activated: false,
             warranty_valid: false,
             batch_recalled: batch.recalled,
+            batch_frozen,
+            batch_expired,
             owner: None,
             activated_at: 0,
             warranty_expiry: 0,
@@ -1200,6 +1215,19 @@ impl VeritagRegistry {
             return Err(RegistryError::UnitRetired);
         }
         Ok(())
+    }
+
+    fn has_pending_claim(env: &Env, unit_id: &BytesN<32>, claims_used: u32) -> bool {
+        let mut claim_id = 1u32;
+        while claim_id <= claims_used {
+            if storage::get_claim(env, unit_id, claim_id)
+                .is_some_and(|claim| claim.outcome == ClaimOutcome::Pending)
+            {
+                return true;
+            }
+            claim_id += 1;
+        }
+        false
     }
 
     fn ensure_transfer_limit(env: &Env, unit: &Unit) -> Result<(), RegistryError> {

@@ -31,6 +31,16 @@ fn sign_webauthn_challenge(
         challenge_str
     );
 
+    sign_webauthn_json(env, signing_key, credential_id, &client_json_str, flags)
+}
+
+fn sign_webauthn_json(
+    env: &Env,
+    signing_key: &SigningKey,
+    credential_id: &Bytes,
+    client_json: &str,
+    flags: u8,
+) -> WebAuthnCredential {
     let mut auth_data = [0u8; 37];
     // rpIdHash = SHA256("veritag.stellar.org")
     let rp_hash = Sha256::digest(b"veritag.stellar.org");
@@ -38,7 +48,7 @@ fn sign_webauthn_challenge(
     auth_data[32] = flags;
     auth_data[33..37].copy_from_slice(&1u32.to_be_bytes());
 
-    let client_data_hash = Sha256::digest(client_json_str.as_bytes());
+    let client_data_hash = Sha256::digest(client_json.as_bytes());
     let mut signed_bytes = std::vec::Vec::with_capacity(69);
     signed_bytes.extend_from_slice(&auth_data);
     signed_bytes.extend_from_slice(&client_data_hash);
@@ -53,7 +63,7 @@ fn sign_webauthn_challenge(
     WebAuthnCredential {
         credential_id: credential_id.clone(),
         authenticator_data: Bytes::from_slice(env, &auth_data),
-        client_data_json: Bytes::from_slice(env, client_json_str.as_bytes()),
+        client_data_json: Bytes::from_slice(env, client_json.as_bytes()),
         signature: BytesN::from_array(env, &sig_arr),
     }
 }
@@ -202,6 +212,18 @@ fn check_webauthn(
         AccountSignature::WebAuthn(credential).into_val(env),
         &Vec::new(env),
     )
+}
+
+fn check_webauthn_json(
+    env: &Env,
+    contract_id: &Address,
+    payload: &Hash<32>,
+    signing_key: &SigningKey,
+    credential_id: &Bytes,
+    client_json: &str,
+) -> Result<(), Result<AccountError, soroban_sdk::InvokeError>> {
+    let credential = sign_webauthn_json(env, signing_key, credential_id, client_json, 0x05);
+    check_webauthn(env, contract_id, payload, credential)
 }
 
 #[test]
@@ -525,4 +547,183 @@ fn test_nonce_replay_rejects_assertion_with_multiple_nonce_challenges() {
         Err(Ok(AccountError::ChallengeMismatch))
     );
     assert_eq!(client.get_nonce(), 0);
+}
+
+#[test]
+fn test_client_data_json_parser_rejects_adversarial_inputs() {
+    let env = Env::default();
+    let (key, public_key) = generate_p256_keypair(&env, 39);
+    let credential_id = Bytes::from_slice(&env, b"adversarial-json-credential");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let client = PasskeyAccountContractClient::new(&env, &contract_id);
+    let payload = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"adversarial-json-payload"));
+    let current = nonce_challenge(&payload, 0);
+    let current_b64_arr = encode_base64url_32(&current);
+    let current_b64 = core::str::from_utf8(&current_b64_arr).unwrap();
+
+    let embedded = std::format!(
+        r#"{{"type":"webauthn.get","origin":"https://evil.example/\"challenge\":\"{}\"","crossOrigin":false}}"#,
+        current_b64
+    );
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &embedded,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+
+    let duplicate = std::format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","challenge":"{}"}}"#,
+        current_b64,
+        current_b64
+    );
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &duplicate,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+
+    let escaped_duplicate = std::format!(
+        r#"{{"challenge":"{}","chal\u006cenge":"{}"}}"#,
+        current_b64,
+        current_b64
+    );
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &escaped_duplicate,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+
+    let valid = std::format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://veritag.stellar.org","crossOrigin":false}}"#,
+        current_b64
+    );
+    let trailing = std::format!("{valid} trailing");
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &trailing,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+
+    let trailing_comma = std::format!(
+        r#"{{"type":"webauthn.get","challenge":"{}",}}"#,
+        current_b64
+    );
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &trailing_comma,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+
+    let oversized = std::format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"{}"}}"#,
+        current_b64,
+        "a".repeat(MAX_CLIENT_DATA_JSON_LEN)
+    );
+    assert!(oversized.len() > MAX_CLIENT_DATA_JSON_LEN);
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &oversized,
+        ),
+        Err(Ok(AccountError::ChallengeMismatch))
+    );
+    assert_eq!(client.get_nonce(), 0);
+
+    let valid_with_escaped_quotes = std::format!(
+        r#"{{"type":"webauthn.get","challenge":"{}","origin":"https://veritag.stellar.org/\"quoted\"","crossOrigin":false}}"#,
+        current_b64
+    );
+    assert_eq!(
+        check_webauthn_json(
+            &env,
+            &contract_id,
+            &payload,
+            &key,
+            &credential_id,
+            &valid_with_escaped_quotes,
+        ),
+        Ok(())
+    );
+    assert_eq!(client.get_nonce(), 1);
+}
+
+#[test]
+fn test_client_data_json_parser_budget_snapshot() {
+    let env = Env::default();
+    let (key, public_key) = generate_p256_keypair(&env, 40);
+    let credential_id = Bytes::from_slice(&env, b"budget-json-credential");
+    let contract_id = env.register(
+        PasskeyAccountContract,
+        (credential_id.clone(), public_key, Option::<Address>::None),
+    );
+    let payload = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"budget-json-payload"));
+    let credential = sign_webauthn_challenge(
+        &env,
+        &key,
+        &credential_id,
+        &nonce_challenge(&payload, 0),
+        0x05,
+    );
+
+    env.cost_estimate().budget().reset_tracker();
+    let before = env.cost_estimate().budget().cpu_instruction_cost();
+    env.as_contract(&contract_id, || {
+        assert_eq!(
+            PasskeyAccountContract::__check_auth(
+                env.clone(),
+                payload,
+                AccountSignature::WebAuthn(credential),
+                Vec::new(&env),
+            ),
+            Ok(())
+        );
+    });
+    let after = env.cost_estimate().budget().cpu_instruction_cost();
+    let cpu_used = after.saturating_sub(before);
+
+    // The previous parser performed two per-byte Bytes::get host-call passes. This path copies
+    // clientDataJSON once via copy_into_slice and parses the fixed stack buffer in one pass.
+    std::println!("passkey challenge parser CPU instructions: {cpu_used}");
+    assert!(cpu_used > 0);
 }

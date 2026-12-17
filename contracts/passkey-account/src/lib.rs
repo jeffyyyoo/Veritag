@@ -9,6 +9,8 @@ use soroban_sdk::{
 
 const INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const INSTANCE_BUMP_AMOUNT: u32 = 518_400;
+const MAX_CLIENT_DATA_JSON_LEN: usize = 1024;
+const CHALLENGE_KEY: &[u8] = b"challenge";
 
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -77,67 +79,224 @@ pub fn encode_base64url_32(input: &[u8; 32]) -> [u8; 43] {
     out
 }
 
-fn contains_challenge_field(client_data_json: &Bytes, expected_b64: &[u8; 43]) -> bool {
-    let prefix = b"\"challenge\":\"";
-    let json_len = client_data_json.len() as usize;
-    if json_len < prefix.len() + expected_b64.len() + 2 {
-        return false;
+fn skip_json_whitespace(json: &[u8], pos: &mut usize) {
+    while matches!(json.get(*pos).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        *pos += 1;
+    }
+}
+
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_json_string(json: &[u8], pos: &mut usize, expected: Option<&[u8]>) -> Option<bool> {
+    if json.get(*pos).copied() != Some(b'"') {
+        return None;
+    }
+    *pos += 1;
+
+    let mut expected_index = 0usize;
+    let mut matches = true;
+    loop {
+        let byte = json.get(*pos).copied()?;
+        *pos += 1;
+        let decoded = match byte {
+            b'"' => {
+                return Some(match expected {
+                    Some(expected_bytes) => matches && expected_index == expected_bytes.len(),
+                    None => true,
+                });
+            }
+            b'\\' => {
+                let escape = json.get(*pos).copied()?;
+                *pos += 1;
+                match escape {
+                    b'"' => b'"',
+                    b'\\' => b'\\',
+                    b'/' => b'/',
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'u' => {
+                        let digits = json.get(*pos..*pos + 4)?;
+                        let mut value = 0u16;
+                        for digit in digits {
+                            value = (value << 4) | u16::from(hex_digit_value(*digit)?);
+                        }
+                        *pos += 4;
+                        if value <= 0x7f {
+                            value as u8
+                        } else {
+                            0xff
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            0x00..=0x1f => return None,
+            _ => byte,
+        };
+
+        if let Some(expected_bytes) = expected {
+            if expected_bytes.get(expected_index).copied() != Some(decoded) {
+                matches = false;
+            }
+            expected_index += 1;
+        }
+    }
+}
+
+fn consume_json_literal(json: &[u8], pos: &mut usize, literal: &[u8]) -> bool {
+    let end = *pos + literal.len();
+    if json.get(*pos..end) == Some(literal) {
+        *pos = end;
+        true
+    } else {
+        false
+    }
+}
+
+fn consume_json_digits(json: &[u8], pos: &mut usize) -> bool {
+    let start = *pos;
+    while json
+        .get(*pos)
+        .copied()
+        .is_some_and(|byte| byte.is_ascii_digit())
+    {
+        *pos += 1;
+    }
+    *pos > start
+}
+
+fn parse_json_number(json: &[u8], pos: &mut usize) -> bool {
+    if json.get(*pos).copied() == Some(b'-') {
+        *pos += 1;
     }
 
-    // Reject nested JSON object injection by tracking brace depth outside string literals
-    let mut depth: i32 = 0;
-    let mut in_str = false;
-    let mut escaped = false;
-    for idx in 0..json_len {
-        let b = client_data_json.get(idx as u32).unwrap_or(0);
-        if in_str {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else if b == b'"' {
-            in_str = true;
-        } else if b == b'{' {
-            depth += 1;
-            if depth > 1 {
-                return false;
-            }
-        } else if b == b'}' {
-            depth -= 1;
-            if depth < 0 {
+    match json.get(*pos).copied() {
+        Some(b'0') => {
+            *pos += 1;
+            if json
+                .get(*pos)
+                .copied()
+                .is_some_and(|byte| byte.is_ascii_digit())
+            {
                 return false;
             }
         }
+        Some(b'1'..=b'9') => {
+            *pos += 1;
+            consume_json_digits(json, pos);
+        }
+        _ => return false,
     }
-    if depth != 0 || in_str {
+
+    if json.get(*pos).copied() == Some(b'.') {
+        *pos += 1;
+        if !consume_json_digits(json, pos) {
+            return false;
+        }
+    }
+
+    if matches!(json.get(*pos).copied(), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(json.get(*pos).copied(), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        if !consume_json_digits(json, pos) {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn parse_json_value(json: &[u8], pos: &mut usize) -> bool {
+    match json.get(*pos).copied() {
+        Some(b'"') => parse_json_string(json, pos, None).is_some(),
+        Some(b't') => consume_json_literal(json, pos, b"true"),
+        Some(b'f') => consume_json_literal(json, pos, b"false"),
+        Some(b'n') => consume_json_literal(json, pos, b"null"),
+        Some(b'-' | b'0'..=b'9') => parse_json_number(json, pos),
+        _ => false,
+    }
+}
+
+fn parse_client_data_challenge(json: &[u8], expected_b64: &[u8; 43]) -> bool {
+    let mut pos = 0usize;
+    skip_json_whitespace(json, &mut pos);
+    if json.get(pos).copied() != Some(b'{') {
+        return false;
+    }
+    pos += 1;
+    skip_json_whitespace(json, &mut pos);
+
+    if json.get(pos).copied() == Some(b'}') {
         return false;
     }
 
     let mut found = false;
-    let mut matches_expected = false;
-    for start in 0..=json_len - prefix.len() {
-        let matches_prefix = prefix
-            .iter()
-            .enumerate()
-            .all(|(offset, byte)| client_data_json.get((start + offset) as u32) == Some(*byte));
-        if !matches_prefix {
-            continue;
-        }
-        // Multiple challenges could let one assertion bind to several nonces.
-        if found {
+    let mut matches = false;
+    loop {
+        skip_json_whitespace(json, &mut pos);
+        let is_challenge_key = match parse_json_string(json, &mut pos, Some(CHALLENGE_KEY)) {
+            Some(matches_key) => matches_key,
+            None => return false,
+        };
+        skip_json_whitespace(json, &mut pos);
+        if json.get(pos).copied() != Some(b':') {
             return false;
         }
-        found = true;
-        let value_start = start + prefix.len();
-        matches_expected = expected_b64.iter().enumerate().all(|(offset, byte)| {
-            client_data_json.get((value_start + offset) as u32) == Some(*byte)
-        }) && client_data_json.get((value_start + expected_b64.len()) as u32)
-            == Some(b'"');
+        pos += 1;
+        skip_json_whitespace(json, &mut pos);
+
+        if is_challenge_key {
+            if found {
+                return false;
+            }
+            found = true;
+            if json.get(pos).copied() != Some(b'"') {
+                return false;
+            }
+            matches = match parse_json_string(json, &mut pos, Some(expected_b64.as_slice())) {
+                Some(value_matches) => value_matches,
+                None => return false,
+            };
+        } else if !parse_json_value(json, &mut pos) {
+            return false;
+        }
+
+        skip_json_whitespace(json, &mut pos);
+        match json.get(pos).copied() {
+            Some(b',') => {
+                pos += 1;
+            }
+            Some(b'}') => {
+                pos += 1;
+                skip_json_whitespace(json, &mut pos);
+                return found && matches && pos == json.len();
+            }
+            _ => return false,
+        }
     }
-    found && matches_expected
+}
+
+fn contains_challenge_field(client_data_json: &Bytes, expected_b64: &[u8; 43]) -> bool {
+    let json_len = client_data_json.len() as usize;
+    if !(2..=MAX_CLIENT_DATA_JSON_LEN).contains(&json_len) {
+        return false;
+    }
+
+    let mut json_buf = [0u8; MAX_CLIENT_DATA_JSON_LEN];
+    client_data_json.copy_into_slice(&mut json_buf[..json_len]);
+    parse_client_data_challenge(&json_buf[..json_len], expected_b64)
 }
 
 #[contract]

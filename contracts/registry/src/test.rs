@@ -13,8 +13,8 @@ use crate::{
     merkle::{compute_leaf, hash_pair, sha256_bytes, MAX_PROOF_DEPTH},
     storage::DataKey,
     types::{
-        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus,
-        DEFAULT_MAX_CLAIMS_PER_UNIT, SECONDS_PER_MONTH,
+        ClaimOutcome, RegistryError, UnitStatus, VerifyStatus, DEFAULT_MAX_CLAIMS_PER_UNIT,
+        SECONDS_PER_MONTH,
     },
     VeritagRegistry, VeritagRegistryClient,
 };
@@ -481,6 +481,14 @@ fn test_warranty_boundary_and_claims_workflow() {
     // Claim #1 filed and repaired
     let claim1_id = f.client.file_claim(&unit_id, &f.service_center);
     assert_eq!(claim1_id, 1);
+    assert_eq!(
+        f.client.try_file_claim(&unit_id, &f.service_center),
+        Err(Ok(RegistryError::ClaimAlreadyPending))
+    );
+    assert_eq!(
+        f.client.get_claim(&unit_id, &claim1_id).unwrap().outcome,
+        ClaimOutcome::Pending
+    );
 
     let report1 = f.hash_str("report-battery-repaired.pdf");
     assert_eq!(
@@ -1553,5 +1561,215 @@ fn test_freeze_preserves_unit_retirement_guard() {
     assert_eq!(
         f.client.try_file_claim(&unit_id, &f.service_center),
         Err(Ok(RegistryError::UnitRetired))
+    );
+}
+
+#[test]
+fn test_verify_serial_reports_invalid_proof_and_batch_state() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("BATCH-VERIFY-STATE");
+    let (root, units) = f.build_sample_batch(3);
+    let expiry = f.env.ledger().timestamp() + 100;
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &root,
+        &12,
+        &f.hash_str("META"),
+        &3,
+        &Some(expiry),
+        &None,
+    );
+
+    let baseline =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(baseline.status, VerifyStatus::AuthenticInactive);
+    assert!(baseline.proof_valid);
+    assert!(!baseline.batch_frozen);
+    assert!(!baseline.batch_expired);
+
+    f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    let active = f
+        .client
+        .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(active.status, VerifyStatus::AuthenticActive);
+    assert!(active.proof_valid);
+    assert!(active.activated);
+
+    let wrong_secret_hash = f.hash_str("WRONG-SECRET-HASH");
+    let invalid_active = f.client.verify_serial(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &wrong_secret_hash,
+    );
+    assert_eq!(invalid_active.status, VerifyStatus::InvalidProof);
+    assert!(invalid_active.activated);
+    assert!(!invalid_active.proof_valid);
+    assert_eq!(invalid_active.owner, Some(f.alice.clone()));
+    assert!(!invalid_active.batch_frozen);
+    assert!(!invalid_active.batch_expired);
+
+    f.client.freeze_batch(&f.brand, &batch_id);
+    let frozen_inactive =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[1].0, &units[1].3, &units[1].2);
+    assert_eq!(frozen_inactive.status, VerifyStatus::AuthenticInactive);
+    assert!(frozen_inactive.proof_valid);
+    assert!(frozen_inactive.batch_frozen);
+    assert!(!frozen_inactive.batch_expired);
+
+    let frozen_active =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(frozen_active.status, VerifyStatus::AuthenticActive);
+    assert!(frozen_active.batch_frozen);
+    assert!(!frozen_active.batch_expired);
+    f.client.unfreeze_batch(&f.brand, &batch_id);
+
+    f.env.ledger().with_mut(|li| li.timestamp = expiry + 1);
+    let expired_active =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[0].0, &units[0].3, &units[0].2);
+    assert_eq!(expired_active.status, VerifyStatus::AuthenticActive);
+    assert!(expired_active.batch_expired);
+    assert!(!expired_active.batch_frozen);
+
+    let expired_inactive =
+        f.client
+            .verify_serial(&f.brand, &batch_id, &units[2].0, &units[2].3, &units[2].2);
+    assert_eq!(expired_inactive.status, VerifyStatus::AuthenticInactive);
+    assert!(expired_inactive.proof_valid);
+    assert!(expired_inactive.batch_expired);
+
+    let expired_invalid = f.client.verify_serial(
+        &f.brand,
+        &batch_id,
+        &units[2].0,
+        &units[2].3,
+        &wrong_secret_hash,
+    );
+    assert_eq!(expired_invalid.status, VerifyStatus::Unknown);
+    assert!(!expired_invalid.proof_valid);
+    assert!(expired_invalid.batch_expired);
+
+    let invalid_active_expired = f.client.verify_serial(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &wrong_secret_hash,
+    );
+    assert_eq!(invalid_active_expired.status, VerifyStatus::InvalidProof);
+    assert!(!invalid_active_expired.proof_valid);
+    assert!(invalid_active_expired.batch_expired);
+
+    let unknown_batch = f.hash_str("BATCH-MISSING");
+    let unknown = f.client.verify_serial(
+        &f.brand,
+        &unknown_batch,
+        &units[0].0,
+        &units[0].3,
+        &units[0].2,
+    );
+    assert_eq!(unknown.status, VerifyStatus::Unknown);
+    assert!(!unknown.batch_frozen);
+    assert!(!unknown.batch_expired);
+}
+
+#[test]
+fn test_pending_claims_respect_flag_and_recall_transitions() {
+    let f = TestFixture::setup();
+    f.setup_verified_brand();
+    let batch_id = f.hash_str("BATCH-CLAIM-SAFETY");
+    let (root, units) = f.build_sample_batch(2);
+    f.client.commit_batch(
+        &f.brand,
+        &batch_id,
+        &root,
+        &12,
+        &f.hash_str("META"),
+        &2,
+        &None,
+        &None,
+    );
+
+    let unit0 = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[0].0,
+        &units[0].3,
+        &units[0].1,
+        &f.alice,
+    );
+    let unit1 = f.client.activate(
+        &f.brand,
+        &batch_id,
+        &units[1].0,
+        &units[1].3,
+        &units[1].1,
+        &f.bob,
+    );
+
+    let pending0 = f.client.file_claim(&unit0, &f.service_center);
+    assert_eq!(pending0, 1);
+    assert_eq!(
+        f.client.try_file_claim(&unit0, &f.service_center),
+        Err(Ok(RegistryError::ClaimAlreadyPending))
+    );
+    assert_eq!(f.client.get_unit(&unit0).unwrap().claims_used, 1);
+
+    f.client
+        .flag_unit(&unit0, &f.hash_str("FLAG-PENDING-CLAIM"));
+    let report = f.hash_str("REPLACEMENT-REPORT");
+    assert_eq!(
+        f.client
+            .try_resolve_claim(&unit0, &pending0, &ClaimOutcome::Replaced, &report),
+        Err(Ok(RegistryError::UnitFlagged))
+    );
+    assert_eq!(
+        f.client.get_unit(&unit0).unwrap().status,
+        UnitStatus::Flagged
+    );
+    assert_eq!(
+        f.client.get_claim(&unit0, &pending0).unwrap().outcome,
+        ClaimOutcome::Pending
+    );
+
+    let pending1 = f.client.file_claim(&unit1, &f.service_center);
+    assert_eq!(pending1, 1);
+    f.client
+        .recall_batch(&f.brand, &batch_id, &2, &f.hash_str("RECALL-PENDING-CLAIM"));
+    assert_eq!(
+        f.client
+            .try_resolve_claim(&unit1, &pending1, &ClaimOutcome::Replaced, &report),
+        Err(Ok(RegistryError::BatchRecalled))
+    );
+    assert_eq!(
+        f.client
+            .try_resolve_claim(&unit1, &pending1, &ClaimOutcome::Approved, &report),
+        Err(Ok(RegistryError::BatchRecalled))
+    );
+    assert_eq!(
+        f.client.get_unit(&unit1).unwrap().status,
+        UnitStatus::Recalled
+    );
+    assert_eq!(
+        f.client.get_claim(&unit1, &pending1).unwrap().outcome,
+        ClaimOutcome::Pending
+    );
+    assert_eq!(
+        f.client.try_file_claim(&unit1, &f.service_center),
+        Err(Ok(RegistryError::BatchRecalled))
     );
 }
