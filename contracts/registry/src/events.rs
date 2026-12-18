@@ -41,6 +41,22 @@ pub struct BrandVerified {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandVerificationRevoked {
+    #[topic]
+    pub brand: Address,
+    pub reason_hash: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BrandDomainUpdated {
+    #[topic]
+    pub brand: Address,
+    pub domain: String,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServiceCenterRegistered {
     #[topic]
     pub brand: Address,
@@ -89,6 +105,16 @@ pub struct BatchTransferLimitUpdated {
     #[topic]
     pub batch_id: BytesN<32>,
     pub max_transfers: Option<u32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BatchClaimLimitUpdated {
+    #[topic]
+    pub brand: Address,
+    #[topic]
+    pub batch_id: BytesN<32>,
+    pub max_claims: Option<u32>,
 }
 
 #[contractevent]
@@ -211,4 +237,11 @@ pub struct BatchUnfrozen {
     pub brand: Address,
     #[topic]
     pub batch_id: BytesN<32>,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryPaused {
+    pub paused: bool,
+    pub admin: Address,
 }
